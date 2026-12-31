@@ -216,15 +216,30 @@ export class CoopBattlePresentation {
       const next = this.scene.arenaNextEnemy;
       const biomeKey = getBiomeKey(batch.snapshot.shared.biome);
       if (next) { next.base.setTexture(`${biomeKey}_b`); next.setPosition(-300, 0).setVisible(true); }
-      const enemies = batch.field.slice(2).filter(Boolean);
+      const enemies: Pokemon[] = batch.field.slice(2).filter(Boolean);
+      const finalX = enemies.map(display => display.x);
+      const arenaX = this.scene.arenaEnemy.x;
       for (const display of enemies) { display.x -= 300; display.setVisible(display.hp > 0); }
       const field = [...this.field.slice(0, 2), ...batch.field.slice(2)];
       this.attachField(field, batch.snapshot.shared);
       for (const display of enemies) this.displayedById.set(display.id, display);
-      await visual((local, done) => animateEncounterScroll(this.scene,
-        [this.scene.arenaEnemy, next, ...enemies, this.trainerSprite], done, local), 2600, signal);
-      if (signal.aborted) return;
-      this.paint(batch.snapshot.shared); next?.setVisible(false);
+      // A stopped scroll leaves its targets mid-tween. Reset synchronously on
+      // cancellation, before the next snapshot can reuse the same displays.
+      const restore = () => {
+        if (this.pending !== batch) return;
+        enemies.forEach((display, i) => { display.x = finalX[i]; });
+        next?.setVisible(false);
+        if (signal.aborted) this.scene.arenaEnemy.x = arenaX;
+        else this.paint(batch.snapshot.shared);
+      };
+      signal.addEventListener('abort', restore, { once: true });
+      try {
+        await visual((local, done) => animateEncounterScroll(this.scene,
+          [this.scene.arenaEnemy, next, ...enemies, this.trainerSprite], done, local), 2600, signal);
+      } finally {
+        signal.removeEventListener('abort', restore);
+        if (!signal.aborted) restore();
+      }
     } else if (event.phase === 'SwitchBiomePhase') {
       const batch = this.pending;
       if (!batch || batch.biomeShown) return;

@@ -106,6 +106,32 @@ test('next encounter and changed biome reuse the original scroll and background 
   }
 });
 
+for (const interruptedBy of ['timeout', 'replacement']) {
+  test(`an encounter scroll interrupted by ${interruptedBy} leaves both enemies on the field`, async () => {
+    const {p,scene,snapshot,applied}=fixture();
+    const player=snapshot.shared.pokemon[0];
+    const enemies=[2,3].map(slot=>({...player,id:player.id+slot,owner:null,fieldIndex:slot}));
+    snapshot.shared.pokemon.push(...enemies);
+    snapshot.shared.field.splice(2,2,...enemies.map(e=>e.id));
+    const field=await p.apply(snapshot,applied,{replay:true,entrance:true});
+    field[2].x=204;field[3].x=268;
+    let stopped=false;
+    scene.tweens.add=({targets})=>{
+      for(const target of targets)target.x+=25; // A slow frame never reaches the end of the scroll.
+      return {stop(){stopped=true;}};
+    };
+    const replay=p.playEvents([{kind:'phase-start',phase:'EncounterPhase',eventId:'entry'}]);
+    assert.deepEqual(field.slice(2).map(e=>e.x),[-71,-7]);
+    if(interruptedBy==='replacement')await p.apply({...snapshot,revision:1},applied);
+    await replay;
+    assert.equal(stopped,true);
+    assert.deepEqual(scene.currentBattle.enemyParty.map(e=>e.x),[204,268]);
+    assert.equal(scene.arenaEnemy.x,0);
+    assert.equal(scene.arenaNextEnemy.visible,false);
+    p.clear();
+  });
+}
+
 test('canceling the actual shared original exit/encounter helpers fences late callbacks',()=>{
   for(const kind of ['faint','return','encounter']){
     const callbacks=[],stopped=[],signal=new AbortController();let completed=0;
