@@ -23,14 +23,14 @@ module.exports=async({app,window,hosts,evaluate:execute,until,peer,peers,hello,r
       for(const item of bindings.result){
         if(item.value?.type!=='object'||!item.value.objectId)continue;
         const match=await debug.sendCommand('Runtime.callFunctionOn',{objectId:item.value.objectId,
-          functionDeclaration:'function(){return typeof this.getCurrentPhase==="function"}',returnByValue:true});
+          functionDeclaration:'function(){return typeof this.getCurrentPhase==="function" && !!this.sys?.isActive?.() && !!this.ui && !!this.getCurrentPhase()?.starterOpen}',returnByValue:true});
         if(match.result.value){
           await debug.sendCommand('Runtime.callFunctionOn',{objectId:item.value.objectId,functionDeclaration:'function(){globalThis.__readyScene=this}'});
           const state=await evaluate('({mode:__readyScene.ui.getMode(),paused:__readyScene.sys.game.isPaused,focus:__readyScene.sys.game.hasFocus,active:__readyScene.sys.isActive(),loop:__readyScene.sys.game.loop.running})');
           console.log('READY_SCENE',JSON.stringify(state));
           // Occluded windows can stop compositor-driven game frames despite visible
           // document state. Drive the real Phaser update/render clock for this QA.
-          await evaluate(`(()=>{const game=__readyScene.sys.game;game.loop.stop();globalThis.__readyFrame=setInterval(()=>game.step(performance.now(),1000/60),1000/60)})()`);
+          await evaluate(`(()=>{const game=__readyScene.sys.game;clearInterval(globalThis.__smokeFrame);game.loop.stop();globalThis.__readyFrame=setInterval(()=>game.step(performance.now(),1000/60),1000/60)})()`);
           report.hiddenWindowManualFrames=true;return;
         }
       }
@@ -40,21 +40,50 @@ module.exports=async({app,window,hosts,evaluate:execute,until,peer,peers,hello,r
   const room=await evaluate(`document.querySelector('.panel').textContent.match(/房间 ([A-Z0-9]{6})/)[1]`);
   const other=await peer(hosts.state().endpoint);peers.push(other);other.send(hello);await other.wait(m=>m.type==='welcome');
   other.send({type:'joinRoom',roomId:room,name:'准备页测试队友'});let snapshot=await other.wait(m=>m.type==='snapshot');
-  const ack=s=>other.send({type:'stateAck',roomId:s.roomId,runId:s.runId,revision:s.revision,decisionId:s.decisionId,
-    connectionEpoch:s.connectionEpoch,sharedHash:s.sharedHash,personalHash:s.personalHash});
-  async function action(value){
-    ack(snapshot);await other.wait(m=>m.type==='syncStatus'&&m.revision===snapshot.revision&&!m.blocked);
+  const ack=s=>{
+    const identity={roomId:s.roomId,runId:s.runId,connectionEpoch:s.connectionEpoch};
+    if(s.grants?.length)other.send({type:'grantAck',...identity,grantIds:s.grants.map(g=>g.id)});
+    other.send({type:'stateAck',...identity,revision:s.revision,decisionId:s.decisionId,
+      sharedHash:s.sharedHash,personalHash:s.personalHash});
+  };
+  other.socket.on('message',data=>{
+    const msg=JSON.parse(data);
+    if(msg.type==='snapshot'&&msg.roomId===room)ack(msg);
+  });
+  async function action(value,retry=false){
+    const previous=other.messages.length;
+    ack(snapshot);
+    await other.wait((m,i)=>i>=previous&&m.type==='syncStatus'&&m.revision===snapshot.revision&&!m.blocked);
     const id=require('node:crypto').randomUUID();
     other.send({type:'submitAction',roomId:snapshot.roomId,runId:snapshot.runId,decisionId:snapshot.decisionId,
       expectedRevision:snapshot.revision,actionId:id,action:value});
-    const receipt=await other.wait(m=>m.type==='actionReceipt'&&m.actionId===id);assert.equal(receipt.accepted,true,receipt.code);
-    snapshot=await other.wait(m=>m.type==='snapshot'&&m.revision>snapshot.revision);ack(snapshot);
+    const receipt=await other.wait(m=>m.type==='actionReceipt'&&m.actionId===id);
+    // Like the renderer, wait for fresh acknowledgements if a simultaneous
+    // player draft invalidated them. Never replay an accepted action.
+    if(retry&&!receipt.accepted&&['SYNC_BLOCKED','STALE_DECISION'].includes(receipt.code)){
+      snapshot=other.messages.findLast(m=>m.type==='snapshot');
+      return action(value);
+    }
+    assert.equal(receipt.accepted,true,receipt.code);
+    snapshot=await other.wait(m=>m.type==='snapshot'&&m.revision>snapshot.revision);
   }
   const runtime=require(join(app.getAppPath(),'build/coop-runtime/original-runtime.cjs'));
   runtime.describeOriginalCatalogs();
-  const ids=[4,7],dexData=Object.fromEntries(ids.map(id=>[id,{ivs:[31,30,29,28,27,26],caughtAttr:149n,natureAttr:2,caughtCount:0,hatchedCount:0}]));
-  const profile=runtime.captureProfile({trainerId:123,secretId:456,eggs:[],dexData,starterEggMoveData:{4:0,7:0}},
-    ids.map(id=>({species:runtime.getPokemonSpecies(id),dexAttr:149n,nature:0,pokerus:false})));
+  // A player host publishes its catalog as soon as both seats are online.
+  // Acknowledge the initial view before submitting the peer's empty draft.
+  ack(snapshot);
+  snapshot=await other.wait(m=>m.type==='snapshot'&&m.shared.catalogReady?.[0]);
+  const ids=[4,7],catalog=ids.map(speciesId=>({speciesId,ivs:[31,30,29,28,27,26],
+    caughtAttr:'149',natureAttr:2,eggMoves:0,caughtCount:0,hatchedCount:0}));
+  const data={trainerId:123,secretId:456,eggs:[],dexData:{},starterEggMoveData:{}};
+  await action({kind:'profile-draft',profile:runtime.captureProfileDraft(data,[],catalog),ready:false},true);
+  assert.deepEqual(snapshot.shared.catalogReady,[true,true]);
+  for(const row of snapshot.personal.roomCatalog){
+    data.dexData[row.speciesId]={...row,caughtAttr:BigInt(row.caughtAttr)};
+    data.starterEggMoveData[row.speciesId]=row.eggMoves;
+  }
+  const profile=runtime.captureProfile(data,
+    ids.map(id=>({species:runtime.getPokemonSpecies(id),dexAttr:149n,nature:0,pokerus:false})),catalog);
   await action({kind:'profile-draft',profile,ready:false});await action({kind:'profile-ready',profile,ready:false});
   mark('preview');
   await until(`document.querySelectorAll('.coop-team-row')[1]?.textContent.includes('已选队')`);
@@ -66,11 +95,9 @@ module.exports=async({app,window,hosts,evaluate:execute,until,peer,peers,hello,r
   await action({kind:'profile-ready',profile,ready:true});
   await until(`document.querySelectorAll('.coop-team-row')[1]?.textContent.includes('已准备')`);
   assert.equal(snapshot.personal.decision.kind,'lobby');
-  // The protocol peer must also acknowledge unsolicited local draft revisions.
-  other.socket.on('message',data=>{const next=JSON.parse(data);if(next.type==='snapshot'&&next.roomId===room)ack(next);});
   mark('selector');
-  await until(`[...document.querySelectorAll('#coop-play-overlay button')].some(b=>b.textContent==='选择队伍'&&!b.disabled)`);
-  await evaluate(`[...document.querySelectorAll('#coop-play-overlay button')].find(b=>b.textContent==='选择队伍').click()`);
+  await until(`[...document.querySelectorAll('#coop-play-overlay button')].some(b=>['选择队伍','重新选队'].includes(b.textContent)&&!b.disabled)`);
+  await evaluate(`[...document.querySelectorAll('#coop-play-overlay button')].find(b=>['选择队伍','重新选队'].includes(b.textContent)).click()`);
   await until(`document.querySelector('#coop-play-overlay').classList.contains('selecting-team')`);
   await delay(1400);
   await sceneDiagnostic();
@@ -98,7 +125,7 @@ module.exports=async({app,window,hosts,evaluate:execute,until,peer,peers,hello,r
   await writeFile(join(evidence,'ready-teams.png'),(await window.webContents.capturePage()).toPNG());
   await until(`[...document.querySelectorAll('#coop-play-overlay button')].some(b=>b.textContent==='提交准备'&&!b.disabled)`);
   await evaluate(`[...document.querySelectorAll('#coop-play-overlay button')].find(b=>b.textContent==='提交准备'&&!b.disabled).click()`);
-  snapshot=await other.wait(m=>m.type==='snapshot'&&m.personal.decision.kind!=='lobby');ack(snapshot);
+  snapshot=await other.wait(m=>m.type==='snapshot'&&m.personal.decision.kind!=='lobby');
   await until(`!document.querySelector('#coop-play-overlay').classList.contains('room-lobby')`);
   mark('battle');
   await until(`__readyScene.getCurrentPhase().latest?.personal.decision.kind==='wait-actions'&&__readyScene.getCurrentPhase().inputReady`);
@@ -107,6 +134,7 @@ module.exports=async({app,window,hosts,evaluate:execute,until,peer,peers,hello,r
   assert.equal(await evaluate('document.querySelectorAll("canvas").length'),1);
   await writeFile(join(evidence,'ready-battle.png'),(await window.webContents.capturePage()).toPNG());
   // A named synthetic display fixture, not an earned item or a rule grant.
+  assert.deepEqual(other.messages.filter(m=>m.type==='error').map(m=>m.code),[]);
   mark('inventory-fixture');
   const owned=await evaluate('__readyScene.getCurrentPhase().model.applied.personal.party[0].id');
   const item=runtime.modifierTypes.LUCKY_EGG().withIdFromFunc(runtime.modifierTypes.LUCKY_EGG).newModifier({id:owned});item.stackCount=2;
