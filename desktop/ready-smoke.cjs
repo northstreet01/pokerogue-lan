@@ -111,7 +111,8 @@ module.exports=async({app,window,hosts,evaluate:execute,until,peer,peers,hello,r
     await delay(350);
   };
   await writeFile(join(evidence,'selector-before.png'),(await window.webContents.capturePage()).toPNG());
-  await press('Right');await press('Enter');await delay(350);await press('Enter');
+  // The catalogue opens on the first starter, with the grid already focused.
+  await press('Enter');await delay(350);await press('Enter');
   await writeFile(join(evidence,'selector-after.png'),(await window.webContents.capturePage()).toPNG());
   await until(`document.querySelectorAll('.coop-team-row')[0].querySelectorAll('.coop-team-slot:not(.empty)').length===1`);
   await press('C');await delay(1500);
